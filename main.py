@@ -6,6 +6,7 @@ import configparser
 import http.cookiejar
 import json
 import logging
+import math
 import os
 import queue
 import random
@@ -493,6 +494,7 @@ class App:
         self.scheduler_enabled = False
         self.schedule_version = 0
         self.closing = False
+        self.displayed_day = now_bj().date()
         self.build_gui()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.after(150, self.consume_events)
@@ -534,8 +536,9 @@ class App:
 
         stats = ttk.LabelFrame(outer, text="签到信息", padding=10)
         stats.pack(fill="x", pady=(0, 8))
-        self.today_var = StringVar(value="未知")
-        self.reward_var = StringVar(value=self.state.get("last_amount") or "—")
+        signed_today = self.state.get("last_sign_date") == self.displayed_day.isoformat()
+        self.today_var = StringVar(value="已签到" if signed_today else "未签到")
+        self.reward_var = StringVar(value=(self.state.get("last_amount") or "—") if signed_today else "—")
         self.next_var = StringVar(value=self.state.get("next_sign_time") or "未安排")
         self.countdown_var = StringVar(value="未安排")
         self.streak_var = StringVar(value="—")
@@ -570,53 +573,85 @@ class App:
         save_config(self.config)
         return username, password
 
-    def launch_sign(self, source: str) -> None:
-        """启动异步签到，成功后更新 GUI 和下一次排程。"""
+    def launch_sign(self, source: str, credentials: tuple[str, str] | None = None) -> bool:
+        """从手动或定时入口启动同一个后台签到线程。"""
         if self.signing:
-            return
+            return False
         try:
-            username, password = self.save_credentials()
+            username, password = credentials if credentials is not None else self.save_credentials()
         except Exception as exc:
-            self.logger.error("\u8f93\u5165\u6821\u9a8c\u5931\u8d25\uff1a%s", exc)
-            self.status_var.set("\u8f93\u5165\u9519\u8bef\uff0c\u8bf7\u67e5\u770b\u65e5\u5fd7")
-            return
+            self.logger.error("输入校验失败：%s", exc)
+            self.status_var.set("输入错误，请查看日志")
+            return False
         self.signing = True
         self.sign_btn.configure(state="disabled")
+        self.start_btn.configure(state="disabled")
+        self.random_btn.configure(state="disabled")
         self.cancel_btn.configure(state="normal")
         self.status_var.set("正在签到")
         self.cancel_event.clear()
         source_version = self.schedule_version if source == "timer" else None
-        threading.Thread(target=self.sign_worker, args=(username, password, source, source_version), daemon=True, name="RiverNexusSign").start()
+        worker = threading.Thread(
+            target=self.sign_worker, args=(username, password, source, source_version),
+            daemon=True, name="RiverNexusSign",
+        )
+        try:
+            worker.start()
+        except RuntimeError:
+            self.logger.exception("无法启动签到线程")
+            self.finish_sign()
+            return False
+        return True
 
     def manual_sign(self) -> None:
-        """\u7acb\u5373\u7b7e\u5230\uff1b\u5b9a\u65f6\u8fd0\u884c\u671f\u95f4\u540c\u6b65\u63a5\u7ba1\u5f53\u524d\u6392\u7a0b\uff0c\u907f\u514d\u4e0e\u5230\u671f\u4efb\u52a1\u7ade\u4e89\u3002"""
-        if self.scheduler_enabled and not self.signing:
-            try:
-                credentials = self.save_credentials()
-            except Exception as exc:
-                self.logger.error("\u8f93\u5165\u6821\u9a8c\u5931\u8d25\uff1a%s", exc)
-                self.status_var.set("\u8f93\u5165\u9519\u8bef\uff0c\u8bf7\u67e5\u770b\u65e5\u5fd7")
-                return
-            # Invalidate a timer_due event that may already be queued. The manual
-            # run then owns the current schedule and restarts it after completion.
-            self.schedule_version += 1
-            self.logger.info("\u5b9a\u65f6\u8fd0\u884c\u671f\u95f4\u624b\u52a8\u89e6\u53d1\u7b7e\u5230\uff1a\u672c\u6b21\u6267\u884c\u540e\u5c06\u7ee7\u7eed\u5b9a\u65f6\u6392\u7a0b")
-            self.launch_sign("timer", credentials)
+        """立即签到；定时开启时接管当前计划，并在签到后恢复定时。"""
+        if self.signing:
             return
-        self.launch_sign("\u624b\u52a8")
+        if not self.scheduler_enabled:
+            self.launch_sign("手动")
+            return
+        try:
+            credentials = self.save_credentials()
+        except Exception as exc:
+            self.logger.error("输入校验失败：%s", exc)
+            self.status_var.set("输入错误，请查看日志")
+            return
+        # 手动签到接管计划，拒绝旧定时线程可能已入队的到期事件。
+        with self.guard:
+            self.schedule_version += 1
+        self.logger.info("定时运行期间手动触发签到：本次执行后将继续定时排程")
+        self.launch_scheduled_sign(credentials)
+
+    def launch_scheduled_sign(self, credentials: tuple[str, str] | None = None) -> None:
+        """执行当前计划；无法启动时明确停止，不留下空转的倒计时。"""
+        if not self.launch_sign("timer", credentials):
+            self.stop_scheduler()
+            self.status_var.set("签到未启动，定时已停止")
+
+    def finish_sign(self) -> None:
+        """由主线程恢复签到和定时按钮。"""
+        self.signing = False
+        self.sign_btn.configure(state="normal")
+        self.cancel_btn.configure(state="disabled")
+        self.start_btn.configure(state="disabled" if self.scheduler_enabled else "normal")
+        self.stop_btn.configure(state="normal" if self.scheduler_enabled else "disabled")
+        self.random_btn.configure(state="normal" if self.scheduler_enabled else "disabled")
 
     def sign_worker(self, username: str, password: str, source: str, source_version: int | None = None) -> None:
         """\u540e\u53f0\u6267\u884c\u7f51\u7edc\u767b\u5f55/\u7b7e\u5230\u4e0e\u6bcf\u65e5\u8c03\u5ea6\u66f4\u65b0\u3002"""
+        rearm = False
         try:
             result = sign_once(username, password, self.cancel_event, self.logger)
-            today = now_bj().strftime("%Y-%m-%d")
-            target = random_next_day(now_bj())
+            if self.cancel_event.is_set():
+                raise SignError("签到任务已停止")
+            finished_at = now_bj()
+            today = finished_at.date().isoformat()
+            target = random_next_day(finished_at)
             with self.guard:
-                self.state.update(last_sign_date=today, last_sign_time=fmt(now_bj()), last_amount=result["reward"], next_sign_time=fmt(target))
+                self.state.update(last_sign_date=today, last_sign_time=fmt(finished_at), last_amount=result["reward"], next_sign_time=fmt(target))
                 write_state(self.state)
             self.events.put({"type": "signed", "already": result["already"], "reward": result["reward"], "message": result["message"], "stats": result["stats"], "next": fmt(target)})
-            if source == "timer":
-                self.events.put({"type": "restart_scheduler", "version": source_version})
+            rearm = source == "timer"
         except Exception as exc:
             if self.cancel_event.is_set():
                 self.logger.info("\u7b7e\u5230\u4efb\u52a1\u5df2\u505c\u6b62")
@@ -643,61 +678,67 @@ class App:
                         self.state["next_sign_time"] = fmt(retry)
                         write_state(self.state)
                     self.events.put({"type": "failed", "error": error_text, "next": fmt(retry), "timer": source == "timer"})
-                    if source == "timer":
-                        self.events.put({"type": "restart_scheduler", "version": source_version})
+                    rearm = source == "timer"
         finally:
             self.events.put({"type": "sign_done"})
+            if rearm:
+                self.events.put({"type": "restart_scheduler", "version": source_version})
             self.logger.info("\u7b7e\u5230\u4efb\u52a1\u6267\u884c\u7ed3\u675f")
             self.logger.info("-" * 60)
 
-    def scheduler_loop(self) -> None:
-        """\u6309\u5317\u4eac\u65f6\u95f4\u8f6e\u8be2\u4e0b\u4e00\u6b21\u8ba1\u5212\uff1b\u5230\u70b9\u540e\u5411\u4e3b\u7ebf\u7a0b\u6295\u9012\u5b9a\u65f6\u7b7e\u5230\u4e8b\u4ef6\u3002"""
-        current = now_bj()
-        version = self.schedule_version
-        today = current.strftime("%Y-%m-%d")
-        with self.guard:
-            signed_today = self.state.get("last_sign_date") == today
-            saved = parse_bj(self.state.get("next_sign_time", ""))
-        if signed_today:
-            target = saved if saved and saved > current else random_next_day(current)
-        elif saved and saved > current:
-            target = saved
-        else:
-            target = random_today(current)
+    def scheduler_is_current(self, version: int) -> bool:
+        """判断轮询是否仍属于当前启用的定时计划。"""
+        return (version == self.schedule_version and self.scheduler_enabled
+                and not self.stop_event.is_set() and not self.cancel_event.is_set()
+                and not self.closing)
 
-        # Always persist the selected time so a restart cannot lose the schedule.
+    def start_scheduler_thread(self) -> None:
+        """在线程创建时捕获计划版本，避免旧线程接管新计划。"""
+        self.scheduler = threading.Thread(
+            target=self.scheduler_loop, args=(self.schedule_version,),
+            daemon=True, name="RiverNexusScheduler",
+        )
+        self.scheduler.start()
+
+    def scheduler_loop(self, version: int) -> None:
+        """按北京时间轮询；到点后投递事件，由主线程启动签到。"""
+        current = now_bj()
         with self.guard:
+            if not self.scheduler_is_current(version):
+                return
+            saved = parse_bj(self.state.get("next_sign_time", ""))
+            if self.state.get("last_sign_date") == current.date().isoformat():
+                target = saved if saved and saved.date() > current.date() else random_next_day(current)
+            else:
+                # 程序重开或电脑休眠错过计划时，恢复后立即补执行，不重新随机。
+                target = saved if saved is not None else random_today(current)
             self.state["next_sign_time"] = fmt(target)
             write_state(self.state)
         self.events.put({"type": "schedule", "next": fmt(target), "version": version})
 
-        while version == self.schedule_version and not self.stop_event.is_set() and not self.cancel_event.is_set() and not self.closing:
+        while self.scheduler_is_current(version):
             current = now_bj()
             if current >= target:
                 with self.guard:
-                    signed_date = self.state.get("last_sign_date", "")
-                if signed_date == current.strftime("%Y-%m-%d"):
-                    target = random_next_day(current)
-                    with self.guard:
+                    if not self.scheduler_is_current(version):
+                        return
+                    signed_today = self.state.get("last_sign_date") == current.date().isoformat()
+                    if signed_today:
+                        target = random_next_day(current)
                         self.state["next_sign_time"] = fmt(target)
                         write_state(self.state)
+                if signed_today:
                     self.events.put({"type": "schedule", "next": fmt(target), "version": version})
                     continue
-                if signed_date and signed_date != current.strftime("%Y-%m-%d"):
-                    self.events.put({"type": "new_day", "today": current.strftime("%Y-%m-%d")})
-                self.logger.info("\u5012\u8ba1\u65f6\u5230\u8fbe\uff0c\u5f00\u59cb\u6267\u884c\u5b9a\u65f6\u7b7e\u5230")
                 self.events.put({"type": "timer_due", "version": version})
                 return
-            # Poll at most once per second and wake immediately when stopped.
-            wait_seconds = min(1.0, max(0.05, (target - current).total_seconds()))
-            self.stop_event.wait(wait_seconds)
-
-    def launch_sign_from_worker(self) -> None:
-        """调度线程发队列消息，由 GUI 主线程安全启动签到工作线程。"""
-        self.events.put({"type": "timer_due"})
+            # 每秒检查一次时间，停止事件可提前唤醒轮询。
+            self.stop_event.wait(min(1.0, max(0.05, (target - current).total_seconds())))
 
     def start_scheduler(self) -> None:
         """保存凭据并开始定时线程。"""
+        if self.signing or self.scheduler_enabled:
+            return
         try:
             self.save_credentials()
         except Exception as exc:
@@ -711,8 +752,7 @@ class App:
         self.start_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
         self.random_btn.configure(state="normal")
-        self.scheduler = threading.Thread(target=self.scheduler_loop, daemon=True, name="RiverNexusScheduler")
-        self.scheduler.start()
+        self.start_scheduler_thread()
         self.status_var.set("定时运行中")
         self.logger.info("定时任务已启动")
 
@@ -722,24 +762,23 @@ class App:
         self.schedule_version += 1
         self.stop_event.set()
         self.stop_btn.configure(state="disabled")
-        self.start_btn.configure(state="normal")
+        self.start_btn.configure(state="disabled" if self.signing else "normal")
         self.random_btn.configure(state="disabled")
         self.status_var.set("已停止")
         self.logger.info("定时任务已停止")
 
     def randomize_schedule(self) -> None:
         """\u5b9a\u65f6\u8fd0\u884c\u671f\u95f4\u91cd\u65b0\u751f\u6210\u6b21\u65e5 00:00-12:00 \u7684\u968f\u673a\u7b7e\u5230\u65f6\u95f4\u3002"""
-        if not self.scheduler_enabled or str(self.start_btn.cget("state")) != "disabled":
+        if self.signing or not self.scheduler_enabled:
             return
         target = random_next_day(now_bj())
         with self.guard:
+            self.schedule_version += 1
             self.state["next_sign_time"] = fmt(target)
             write_state(self.state)
-        self.schedule_version += 1
-        self.events.put({"type": "schedule", "next": fmt(target)})
+        self.next_var.set(fmt(target))
         self.status_var.set("\u968f\u673a\u65f6\u95f4\u5df2\u66f4\u65b0")
-        self.scheduler = threading.Thread(target=self.scheduler_loop, daemon=True, name="RiverNexusScheduler")
-        self.scheduler.start()
+        self.start_scheduler_thread()
 
 #     def test_10s_schedule(self) -> None:
 #         """临时测试：沿用定时签到逻辑，把下一次签到安排在 10 秒后。"""
@@ -765,12 +804,7 @@ class App:
 #         self.next_var.set(fmt(target))
 #         self.status_var.set("测试签到已安排")
 #         self.logger.info("【测试】签到时间：%s（10 秒后）", fmt(target))
-#         self.scheduler = threading.Thread(
-#             target=self.scheduler_loop,
-#             daemon=True,
-#             name="RiverNexusScheduler",
-#         )
-#         self.scheduler.start()
+#         self.start_scheduler_thread()
 #
     def immediate_stop(self) -> None:
         """\u7acb\u5373\u8bf7\u6c42\u505c\u6b62\u5f53\u524d\u7b7e\u5230\u53ca\u5b9a\u65f6\u8f6e\u8be2\u3002"""
@@ -778,10 +812,10 @@ class App:
         self.scheduler_enabled = False
         self.schedule_version += 1
         self.stop_event.set()
-        self.start_btn.configure(state="normal")
+        self.start_btn.configure(state="disabled" if self.signing else "normal")
         self.stop_btn.configure(state="disabled")
         self.random_btn.configure(state="disabled")
-        self.status_var.set("\u6b63\u5728\u505c\u6b62")
+        self.status_var.set("正在停止")
         self.logger.warning("\u5df2\u8bf7\u6c42\u7acb\u5373\u505c\u6b62")
 
     def consume_events(self) -> None:
@@ -801,7 +835,8 @@ class App:
                     self.log.see(END)
                     self.log.configure(state="disabled")
                 elif kind == "schedule":
-                    self.next_var.set(event["next"])
+                    if self.scheduler_is_current(event["version"]):
+                        self.next_var.set(event["next"])
                 elif kind == "signed":
                     self.today_var.set("已签到")
                     self.reward_var.set(event["reward"])
@@ -827,36 +862,16 @@ class App:
                     self.next_var.set(event["next"])
                     self.logger.error("签到失败，将于 %s 重试", event["next"])
                 elif kind == "sign_done":
-                    self.signing = False
-                    self.sign_btn.configure(state="normal")
-                    self.cancel_btn.configure(state="disabled")
-                    if self.stop_event.is_set():
-                        self.start_btn.configure(state="normal")
-                        self.stop_btn.configure(state="disabled")
-                        self.random_btn.configure(state="disabled")
-                elif kind == "new_day":
-                    if self.state.get("last_sign_date") != event["today"]:
-                        self.today_var.set("未签到")
-                        self.reward_var.set("—")
-                        self.status_var.set("等待定时签到")
-                        self.logger.info("已进入新的一天：%s，等待定时签到", event["today"])
+                    self.finish_sign()
+                    if self.cancel_event.is_set():
+                        self.status_var.set("已停止")
                 elif kind == "timer_due":
-                    if self.state.get("last_sign_date") != now_bj().strftime("%Y-%m-%d"):
-                        self.today_var.set("未签到")
-                        self.reward_var.set("—")
-                        self.status_var.set("等待定时签到")
-                    if (event.get("version") == self.schedule_version
-                            and not self.signing
-                            and self.scheduler_enabled
-                            and not self.stop_event.is_set()):
-                        self.launch_sign("timer")
+                    if self.scheduler_is_current(event["version"]) and not self.signing:
+                        self.logger.info("倒计时到达，开始执行定时签到")
+                        self.launch_scheduled_sign()
                 elif kind == "restart_scheduler":
-                    if (self.scheduler_enabled
-                            and not self.stop_event.is_set()
-                            and not self.closing
-                            and (event.get("version") is None or event.get("version") == self.schedule_version)):
-                        self.scheduler = threading.Thread(target=self.scheduler_loop, daemon=True, name="RiverNexusScheduler")
-                        self.scheduler.start()
+                    if self.scheduler_is_current(event["version"]) and not self.signing:
+                        self.start_scheduler_thread()
                 self.events.task_done()
         except queue.Empty:
             pass
@@ -897,11 +912,21 @@ class App:
         """每秒使用北京时间刷新下次签到倒计时。"""
         if self.closing:
             return
-        target = parse_bj(self.state.get("next_sign_time", ""))
+        current = now_bj()
+        with self.guard:
+            target = parse_bj(self.state.get("next_sign_time", ""))
+            signed_today = self.state.get("last_sign_date") == current.date().isoformat()
+        if current.date() != self.displayed_day:
+            self.displayed_day = current.date()
+            if not signed_today:
+                self.today_var.set("未签到")
+                self.reward_var.set("—")
+                if self.scheduler_enabled and not self.signing:
+                    self.status_var.set("等待定时签到")
         if not target:
             self.countdown_var.set("未安排")
         else:
-            remaining = max(0, int((target - now_bj()).total_seconds()))
+            remaining = max(0, math.ceil((target - current).total_seconds()))
             days, rem = divmod(remaining, 86400)
             hours, rem = divmod(rem, 3600)
             minutes, seconds = divmod(rem, 60)

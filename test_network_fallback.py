@@ -12,15 +12,14 @@ class NetworkFallbackTests(unittest.TestCase):
         app.scheduler_enabled = True
         app.signing = False
         app.schedule_version = 7
+        app.guard = threading.RLock()
         app.logger = logging.getLogger("test")
         app.save_credentials = lambda: ("user", "password")
-        launched = []
-        app.launch_sign = lambda source, credentials=None: launched.append((source, credentials))
-
-        app.manual_sign()
+        with patch.object(app, "launch_sign", autospec=True, return_value=True) as launch:
+            app.manual_sign()
 
         self.assertEqual(app.schedule_version, 8)
-        self.assertEqual(launched, [("timer", ("user", "password"))])
+        launch.assert_called_once_with("timer", ("user", "password"))
 
     def test_connection_failure_retries_through_system_proxy(self):
         direct, proxy = object(), object()
