@@ -31,6 +31,7 @@ WELFARE_URL = "https://rivernexus.vip/welfare"
 LOGIN_API = "/api/user/login"
 CHECKIN_API = "/api/user/checkin"
 API_TIMEOUT_SECONDS = 8
+RETRY_INTERVAL = timedelta(hours=1)
 MAX_GUI_LOG_LINES = 3000
 QUOTA_UNITS_PER_USD = Decimal("500000")
 USD_QUANTUM = Decimal("0.0001")
@@ -44,7 +45,7 @@ CONFIG_PATH = ROOT / "config.ini"
 STATE_PATH = ROOT / "state.json"
 LOG_DIR = ROOT / "logs"
 EMPTY_STATE = {"last_sign_date": "", "last_sign_time": "", "last_amount": "", "next_sign_time": ""}
-CONFIG_TEMPLATE = """[account]\nusername =\npassword =\n\n[settings]\nretry_interval_minutes = 30\n"""
+CONFIG_TEMPLATE = """[account]\nusername =\npassword =\n\n[settings]\nretry_interval_minutes = 60\n"""
 
 
 def now_bj() -> datetime:
@@ -84,8 +85,8 @@ def load_config() -> configparser.ConfigParser:
     for key, value in (("username", ""), ("password", "")):
         if not parser.has_option("account", key):
             parser.set("account", key, value)
-    if not parser.has_option("settings", "retry_interval_minutes"):
-        parser.set("settings", "retry_interval_minutes", "30")
+    # 新规则固定每小时重试，覆盖旧版本配置里遗留的 30 分钟。
+    parser.set("settings", "retry_interval_minutes", "60")
     return parser
 
 
@@ -189,19 +190,33 @@ class SignError(RuntimeError):
 
 
 class NetworkError(SignError):
-    """?????????????????"""
+    """网络连接、代理或请求超时。"""
 
 
 class HttpStatusError(SignError):
-    """HTTP ????????"""
+    """保留服务器返回的 HTTP 状态码。"""
 
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str) -> None:
         super().__init__(message)
         self.status = status
 
+
+def api_message(data: dict[str, Any], default: str) -> str:
+    """只提取服务器提示和错误代码，不向日志输出完整响应或令牌。"""
+    error = data.get("error")
+    nested = error if isinstance(error, dict) else {}
+    message = data.get("message") or nested.get("message")
+    if not isinstance(message, str) or not message.strip():
+        message = error if isinstance(error, str) and error.strip() else default
+    code = data.get("code") or nested.get("code")
+    if isinstance(code, (str, int)) and not isinstance(code, bool):
+        return f"{message}（错误代码：{code}）"
+    return message
+
+
 def request_json(opener: Any, path: str, method: str, payload: dict[str, Any] | None,
                  token: str = "", cancel: threading.Event | None = None) -> dict[str, Any]:
-    """?? JSON API ????????????? HTTP ????"""
+    """请求最新 JSON 数据，并在收发前后检查取消状态。"""
     if cancel and cancel.is_set():
         raise SignError("\u64cd\u4f5c\u5df2\u505c\u6b62")
     headers = {
@@ -210,11 +225,18 @@ def request_json(opener: Any, path: str, method: str, payload: dict[str, Any] | 
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/128 Safari/537.36",
         "Origin": SITE_HOME.rstrip("/"),
         "Referer": SITE_HOME,
+        # 每次福利状态读取都要求源站返回最新结果，避免跨日沿用缓存。
+        "Cache-Control": "no-cache, no-store, max-age=0",
+        "Pragma": "no-cache",
     }
     if token:
         headers["Authorization"] = f"Bearer {token}"
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
-    request = urllib.request.Request(SITE_HOME.rstrip("/") + path, data=body, headers=headers, method=method)
+    request_url = SITE_HOME.rstrip("/") + path
+    if method == "GET" and path == CHECKIN_API:
+        # 唯一查询参数可绕过 CDN/反向代理对今日签到状态的旧缓存。
+        request_url += f"?_fresh={time.time_ns()}"
+    request = urllib.request.Request(request_url, data=body, headers=headers, method=method)
     try:
         with opener.open(request, timeout=API_TIMEOUT_SECONDS) as response:
             status = response.status
@@ -225,14 +247,17 @@ def request_json(opener: Any, path: str, method: str, payload: dict[str, Any] | 
             body_data = json.loads(text)
         except json.JSONDecodeError:
             body_data = {}
-        nested = body_data.get("error") if isinstance(body_data.get("error"), dict) else {}
-        message = body_data.get("message") or nested.get("message") or text[:300] or f"HTTP {exc.code}"
+        if not isinstance(body_data, dict):
+            body_data = {}
+        message = api_message(body_data, exc.reason or f"HTTP {exc.code}")
         if exc.code in (401, 403):
             raise SignError(f"\u8d26\u53f7\u6216\u5bc6\u7801\u9519\u8bef\uff0c\u6216\u767b\u5f55\u5df2\u5931\u6548\uff08HTTP {exc.code}\uff09\uff1a{message}") from exc
         raise HttpStatusError(exc.code, f"\u670d\u52a1\u5668\u9519\u8bef\uff08HTTP {exc.code}\uff09\uff1a{message}") from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         reason = getattr(exc, "reason", None) or str(exc)
         raise NetworkError(f"\u7f51\u7edc\u8fde\u63a5\u5931\u8d25\uff1a{reason}") from exc
+    if cancel and cancel.is_set():
+        raise SignError("操作已停止")
     try:
         data = json.loads(text) if text else {}
     except json.JSONDecodeError as exc:
@@ -386,79 +411,89 @@ def parse_welfare_stats(data: Any) -> dict[str, str]:
     }
 
 def sign_once(username: str, password: str, cancel: threading.Event, logger: logging.Logger) -> dict[str, Any]:
-    """???????????????? POST ???????"""
+    """每轮全新登录并提交一次签到；状态查询只用于刷新统计，不能跳过提交。"""
     cookie_jar = http.cookiejar.CookieJar()
-    # Force the first attempt to bypass both environment and Windows system proxies.
-    direct_opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({}),
-        urllib.request.HTTPCookieProcessor(cookie_jar),
-    )
-    # Discover environment/Windows proxy settings instead of assuming a fixed port.
-    system_proxies = urllib.request.getproxies()
-    usable_proxies = {scheme: value for scheme, value in system_proxies.items()
-                      if scheme in {"http", "https"} and value}
-    proxy_opener = (
-        urllib.request.build_opener(
-            urllib.request.ProxyHandler(usable_proxies),
+    token = ""
+    try:
+        if cancel.is_set():
+            raise SignError("操作已停止")
+        # Cookie、令牌和 opener 只属于本轮；不从文件或上一轮恢复登录态。
+        direct_opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
             urllib.request.HTTPCookieProcessor(cookie_jar),
         )
-        if usable_proxies else None
-    )
+        system_proxies = urllib.request.getproxies()
+        usable_proxies = {scheme: value for scheme, value in system_proxies.items()
+                          if scheme in {"http", "https"} and value}
+        proxy_opener = (
+            urllib.request.build_opener(
+                urllib.request.ProxyHandler(usable_proxies),
+                urllib.request.HTTPCookieProcessor(cookie_jar),
+            )
+            if usable_proxies else None
+        )
+        logger.info("已创建全新登录会话，不复用 Cookie、令牌或旧签到查询结果")
+        logger.info("正在登录 %s", "https://rivernexus.vip/sign-in")
+        login = request_with_fallback(
+            direct_opener, proxy_opener, LOGIN_API, "POST",
+            {"username": username, "password": password}, "", cancel, logger,
+            retry_login_conflict_via_proxy=True,
+        )
+        if cancel.is_set():
+            raise SignError("操作已停止")
+        if login.get("success") is not True:
+            message = api_message(login, "服务器拒绝登录")
+            raise SignError(f"账号或密码错误/登录失败（HTTP {login.get('_http_status', '?')}）：{message}")
+        login_data = login.get("data") if isinstance(login.get("data"), dict) else {}
+        token = str(login_data.get("access_token") or login_data.get("token") or "")
+        if not token:
+            raise SignError("登录响应未包含有效令牌，无法确认账号密码校验成功")
+        logger.info("登录校验成功")
 
-    logger.info("\u6b63\u5728\u767b\u5f55 %s", "https://rivernexus.vip/sign-in")
-    login = request_with_fallback(
-        direct_opener, proxy_opener, LOGIN_API, "POST",
-        {"username": username, "password": password}, "", cancel, logger,
-        retry_login_conflict_via_proxy=True,
-    )
-    if login.get("success") is not True:
-        message = login.get("message") or login.get("error") or "\u670d\u52a1\u5668\u62d2\u7edd\u767b\u5f55"
-        raise SignError(f"\u8d26\u53f7\u6216\u5bc6\u7801\u9519\u8bef/\u767b\u5f55\u5931\u8d25\uff08HTTP {login.get('_http_status', '?')}\uff09\uff1a{message}")
-    login_data = login.get("data") if isinstance(login.get("data"), dict) else {}
-    token = str(login_data.get("access_token") or login_data.get("token") or "")
-    if not token:
-        raise SignError("\u767b\u5f55\u54cd\u5e94\u672a\u5305\u542b\u6709\u6548\u4ee4\u724c\uff0c\u65e0\u6cd5\u786e\u8ba4\u8d26\u53f7\u5bc6\u7801\u6821\u9a8c\u6210\u529f")
-    logger.info("\u767b\u5f55\u6821\u9a8c\u6210\u529f")
+        # 不读取本地日期或 GET 的已签到标志来短路，直接执行与手动按钮相同的 POST。
+        logger.info("执行立即签到接口：POST %s", CHECKIN_API)
+        result = request_with_fallback(
+            direct_opener, proxy_opener, CHECKIN_API, "POST", {}, token, cancel, logger,
+        )
+        if cancel.is_set():
+            raise SignError("操作已停止")
+        message = api_message(result, "服务器未返回签到提示")
+        # 含“已签到”的失败响应也不是成功证据，不能将它记为今天成功或排到次日。
+        if result.get("success") is not True:
+            raise SignError(f"签到接口返回失败（HTTP {result.get('_http_status', '?')}）：{message}")
+        already = "已签到" in message or "已经签到" in message
+        reward_data = result.get("data") if result.get("data") is not None else result
+        reward = extract_reward(reward_data, message)
+        stats = parse_welfare_stats(result)
+        if already:
+            logger.info("服务器确认今日已签到：%s；本次奖励：%s", message, reward)
+        else:
+            logger.info("签到成功，奖励：%s；服务器提示：%s", reward, message)
 
-    logger.info("\u8bfb\u53d6\u798f\u5229\u7b7e\u5230\u6570\u636e\uff1a%s", WELFARE_URL)
-    status = request_with_fallback(direct_opener, proxy_opener, CHECKIN_API, "GET", None, token, cancel, logger)
-    stats = parse_welfare_stats(status)
-    status_data = status.get("data") if isinstance(status.get("data"), dict) else {}
-    messages = [str(item.get("message", "")) for item in walk_dicts(status) if item.get("message")]
-    checked = any(
-        item.get("checked_in_today") is True or item.get("already_signed") is True
-        for item in walk_dicts(status)
-    )
-    checked = checked or any(
-        any(word in message for word in ("\u4eca\u65e5\u5df2\u7b7e\u5230", "\u5df2\u7ecf\u7b7e\u5230", "\u5df2\u5b8c\u6210\u7b7e\u5230"))
-        for message in messages
-    )
-    if checked:
-        message = str(status.get("message") or status_data.get("message") or "\u4eca\u65e5\u5df2\u7b7e\u5230")
-        reward = extract_reward(status, message)
-        logger.info("\u4eca\u65e5\u5df2\u7b7e\u5230\uff1a%s\uff1b\u672c\u6b21\u5956\u52b1\uff1a%s", message, reward)
-        return {"already": True, "reward": reward, "message": message, "stats": stats}
+        # POST 已成功后才重新拉取无缓存统计；统计失败不应抹掉已确认的签到结果。
+        try:
+            logger.info("刷新福利签到统计：%s", WELFARE_URL)
+            status = request_with_fallback(
+                direct_opener, proxy_opener, CHECKIN_API, "GET", None, token, cancel, logger,
+            )
+            if cancel.is_set():
+                raise SignError("操作已停止")
+            if status.get("success") is not True:
+                raise SignError(api_message(status, "服务器拒绝读取签到统计"))
+            refreshed = parse_welfare_stats(status)
+            for key, value in refreshed.items():
+                if value not in {"—", "?", "N/A", "未识别"}:
+                    stats[key] = value
+        except Exception as exc:
+            if cancel.is_set():
+                raise SignError("操作已停止") from exc
+            logger.warning("签到已成功，统计刷新失败：%s", exc)
+        return {"already": already, "reward": reward, "message": message, "stats": stats}
+    finally:
+        # 只清理本应用的会话，不影响网页浏览器或撤销账号的其他服务端会话。
+        cookie_jar.clear()
+        token = ""
 
-    if cancel.is_set():
-        raise SignError("\u64cd\u4f5c\u5df2\u505c\u6b62")
-    logger.info("\u6267\u884c\u7acb\u5373\u7b7e\u5230\u63a5\u53e3\uff1aPOST %s", CHECKIN_API)
-    result = request_with_fallback(direct_opener, proxy_opener, CHECKIN_API, "POST", {}, token, cancel, logger)
-    message = str(result.get("message") or result.get("error") or json.dumps(result, ensure_ascii=False))
-    success = result.get("success") is True
-    already = "\u5df2\u7b7e\u5230" in message or "\u5df2\u7ecf\u7b7e\u5230" in message
-    if not success and not already:
-        raise SignError(f"\u7b7e\u5230\u5931\u8d25\uff08HTTP {result.get('_http_status', '?')}\uff09\uff1a{message}")
-    reward_data = result.get("data") if result.get("data") is not None else result
-    reward = extract_reward(reward_data, message)
-    if already:
-        logger.info("\u670d\u52a1\u5668\u63d0\u793a\u4eca\u65e5\u5df2\u7b7e\u5230\uff1a%s\uff1b\u672c\u6b21\u5956\u52b1\uff1a%s", message, reward)
-    else:
-        logger.info("\u7b7e\u5230\u6210\u529f\uff0c\u5956\u52b1\uff1a%s\uff1b\u670d\u52a1\u5668\u63d0\u793a\uff1a%s", reward, message)
-    refreshed = parse_welfare_stats(result)
-    for key, value in stats.items():
-        if refreshed[key] in {"\u2014", "?", "N/A"}:
-            refreshed[key] = value
-    return {"already": already, "reward": reward, "message": message, "stats": refreshed}
 
 
 def random_next_day(base: datetime) -> datetime:
@@ -638,7 +673,7 @@ class App:
         self.random_btn.configure(state="normal" if self.scheduler_enabled else "disabled")
 
     def sign_worker(self, username: str, password: str, source: str, source_version: int | None = None) -> None:
-        """\u540e\u53f0\u6267\u884c\u7f51\u7edc\u767b\u5f55/\u7b7e\u5230\u4e0e\u6bcf\u65e5\u8c03\u5ea6\u66f4\u65b0\u3002"""
+        """共用登录签到流程；成功续排次日，任何未取消的失败一小时后再试。"""
         rearm = False
         try:
             result = sign_once(username, password, self.cancel_event, self.logger)
@@ -654,36 +689,27 @@ class App:
             rearm = source == "timer"
         except Exception as exc:
             if self.cancel_event.is_set():
-                self.logger.info("\u7b7e\u5230\u4efb\u52a1\u5df2\u505c\u6b62")
-                self.emit_status(status="\u5df2\u505c\u6b62")
+                self.logger.info("签到任务已停止")
+                self.emit_status(status="已停止")
             else:
                 error_text = str(exc)
-                auth_error = isinstance(exc, SignError) and (
-                    "\u8d26\u53f7\u6216\u5bc6\u7801\u9519\u8bef" in error_text
-                    or "\u767b\u5f55\u5931\u8d25" in error_text
-                )
-                if auth_error:
-                    self.logger.error("\u7b7e\u5230\u5931\u8d25\uff1a%s", error_text)
-                    self.scheduler_enabled = False
-                    self.stop_event.set()
-                    self.events.put({"type": "auth_failed", "error": error_text})
+                if isinstance(exc, SignError):
+                    self.logger.error("签到失败：%s", error_text)
                 else:
-                    if isinstance(exc, SignError):
-                        self.logger.error("\u7b7e\u5230\u5931\u8d25\uff1a%s", error_text)
-                    else:
-                        self.logger.exception("\u7b7e\u5230\u5931\uff1a%s", error_text)
-                    retry_minutes = max(1, self.config.getint("settings", "retry_interval_minutes", fallback=30))
-                    retry = now_bj() + timedelta(minutes=retry_minutes)
-                    with self.guard:
-                        self.state["next_sign_time"] = fmt(retry)
-                        write_state(self.state)
-                    self.events.put({"type": "failed", "error": error_text, "next": fmt(retry), "timer": source == "timer"})
-                    rearm = source == "timer"
+                    self.logger.exception("签到失败：%s", error_text)
+                # 最新规则固定一小时，旧配置中的 30 分钟不再影响定时失败重试。
+                # 登录失败同样保留定时：用户修正账号后，下一轮会重新读取凭据。
+                retry = now_bj() + RETRY_INTERVAL
+                with self.guard:
+                    self.state["next_sign_time"] = fmt(retry)
+                    write_state(self.state)
+                self.events.put({"type": "failed", "error": error_text, "next": fmt(retry), "timer": source == "timer"})
+                rearm = source == "timer"
         finally:
             self.events.put({"type": "sign_done"})
             if rearm:
                 self.events.put({"type": "restart_scheduler", "version": source_version})
-            self.logger.info("\u7b7e\u5230\u4efb\u52a1\u6267\u884c\u7ed3\u675f")
+            self.logger.info("签到任务执行结束")
             self.logger.info("-" * 60)
 
     def scheduler_is_current(self, version: int) -> bool:
@@ -701,17 +727,19 @@ class App:
         self.scheduler.start()
 
     def scheduler_loop(self, version: int) -> None:
-        """按北京时间轮询；到点后投递事件，由主线程启动签到。"""
+        """按北京时间轮询；计划到期时总是调用服务端实时核对。"""
         current = now_bj()
         with self.guard:
             if not self.scheduler_is_current(version):
                 return
             saved = parse_bj(self.state.get("next_sign_time", ""))
-            if self.state.get("last_sign_date") == current.date().isoformat():
-                target = saved if saved and saved.date() > current.date() else random_next_day(current)
+            if saved is not None:
+                # 保存的计划优先，即使已过期也必须触发，不能用旧的签到日期跳过。
+                target = saved
+            elif self.state.get("last_sign_date") == current.date().isoformat():
+                target = random_next_day(current)
             else:
-                # 程序重开或电脑休眠错过计划时，恢复后立即补执行，不重新随机。
-                target = saved if saved is not None else random_today(current)
+                target = random_today(current)
             self.state["next_sign_time"] = fmt(target)
             write_state(self.state)
         self.events.put({"type": "schedule", "next": fmt(target), "version": version})
@@ -722,17 +750,10 @@ class App:
                 with self.guard:
                     if not self.scheduler_is_current(version):
                         return
-                    signed_today = self.state.get("last_sign_date") == current.date().isoformat()
-                    if signed_today:
-                        target = random_next_day(current)
-                        self.state["next_sign_time"] = fmt(target)
-                        write_state(self.state)
-                if signed_today:
-                    self.events.put({"type": "schedule", "next": fmt(target), "version": version})
-                    continue
+                # 到期只分发事件；主线程会调用与立即签到相同的新登录、POST 流程。
                 self.events.put({"type": "timer_due", "version": version})
                 return
-            # 每秒检查一次时间，停止事件可提前唤醒轮询。
+            # 最多每秒检查一次；停止事件能立即唤醒，不使用忙等。
             self.stop_event.wait(min(1.0, max(0.05, (target - current).total_seconds())))
 
     def start_scheduler(self) -> None:

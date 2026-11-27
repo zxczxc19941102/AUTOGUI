@@ -1,4 +1,6 @@
-﻿import logging
+﻿import io
+import json
+import logging
 import threading
 import unittest
 from unittest.mock import patch
@@ -20,6 +22,37 @@ class NetworkFallbackTests(unittest.TestCase):
 
         self.assertEqual(app.schedule_version, 8)
         launch.assert_called_once_with("timer", ("user", "password"))
+
+    def test_checkin_status_get_disables_cache_and_uses_fresh_query(self):
+        class Response:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return b"{\"success\":true,\"data\":{\"checked_in_today\":false}}"
+
+        class Opener:
+            request = None
+
+            def open(self, request, timeout):
+                self.request = request
+                self.timeout = timeout
+                return Response()
+
+        opener = Opener()
+        result = main.request_json(
+            opener, main.CHECKIN_API, "GET", None, "token", threading.Event(),
+        )
+
+        self.assertFalse(result["data"]["checked_in_today"])
+        self.assertIn("_fresh=", opener.request.full_url)
+        self.assertEqual(opener.request.get_header("Cache-control"), "no-cache, no-store, max-age=0")
+        self.assertEqual(opener.request.get_header("Pragma"), "no-cache")
 
     def test_connection_failure_retries_through_system_proxy(self):
         direct, proxy = object(), object()
