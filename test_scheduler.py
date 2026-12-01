@@ -24,6 +24,11 @@ class SchedulerTests(unittest.TestCase):
         self.app = app = main.App.__new__(main.App)
         app.events = queue.Queue()
         app.guard = threading.RLock()
+        app.network_lock = threading.Lock()
+        app.refresh_enabled = False
+        app.refresh_version = app.sign_epoch = 0
+        app.refresh_stop = threading.Event()
+        app.auto_retry_at = None
         app.stop_event = threading.Event()
         app.cancel_event = threading.Event()
         app.closing = app.signing = False
@@ -38,7 +43,7 @@ class SchedulerTests(unittest.TestCase):
         }
         for attr in (
             "root", "logger", "today_var", "reward_var", "status_var", "next_var",
-            "countdown_var", "streak_var", "month_var", "total_var", "start_btn",
+            "countdown_var", "streak_var", "month_var", "total_var", "pending_balance_var", "invited_users_var", "start_btn",
             "stop_btn", "random_btn", "sign_btn", "cancel_btn",
         ):
             setattr(app, attr, Mock())
@@ -65,11 +70,11 @@ class SchedulerTests(unittest.TestCase):
         self.sign.assert_not_called()
         self.app.consume_events()
 
-        self.sign.assert_called_once_with("test-user", "test-password", self.app.cancel_event, self.app.logger)
+        self.sign.assert_called_once_with("test-user", "test-password", self.app.cancel_event, self.app.logger, events=self.app.events)
         self.app.start_scheduler_thread.assert_called_once()
         self.assertFalse(self.app.signing)
         self.assertEqual(self.app.state["next_sign_time"], main.fmt(self.next_due))
-        self.app.today_var.set.assert_called_with("已签到")
+        self.app.today_var.set.assert_called_with("今日已签到")
         self.app.streak_var.set.assert_called_with("31")
         self.app.month_var.set.assert_called_with("$2.48")
 
@@ -94,7 +99,7 @@ class SchedulerTests(unittest.TestCase):
             next_day.assert_not_called()
         self.app.consume_events()
 
-        self.sign.assert_called_once_with("test-user", "test-password", self.app.cancel_event, self.app.logger)
+        self.sign.assert_called_once_with("test-user", "test-password", self.app.cancel_event, self.app.logger, events=self.app.events)
         self.assertEqual(self.app.state["next_sign_time"], main.fmt(self.next_due))
 
     def test_future_saved_plan_is_kept_even_when_local_state_says_signed_today(self) -> None:
@@ -184,12 +189,12 @@ class SchedulerTests(unittest.TestCase):
             self.assertTrue(self.app.scheduler_enabled)
         self.assertEqual(self.sign.call_count, 3)
         self.assertEqual(self.app.start_scheduler_thread.call_count, 3)
-        self.app.today_var.set.assert_called_with("已签到")
+        self.app.today_var.set.assert_called_with("今日已签到")
 
     def test_cancelled_round_does_not_write_success_or_rearm(self) -> None:
         before = dict(self.app.state)
 
-        def cancel_request(*_args):
+        def cancel_request(*_args, **_kwargs):
             self.app.cancel_event.set()
             raise main.SignError("操作已停止")
 
@@ -203,7 +208,7 @@ class SchedulerTests(unittest.TestCase):
         self.assertFalse(self.app.signing)
 
     def test_stop_during_failed_round_prevents_scheduler_restart(self) -> None:
-        def fail_after_stop(*_args):
+        def fail_after_stop(*_args, **_kwargs):
             self.app.stop_scheduler()
             raise main.NetworkError("offline")
 
@@ -215,6 +220,18 @@ class SchedulerTests(unittest.TestCase):
         self.app.start_scheduler_thread.assert_not_called()
         self.app.start_btn.configure.assert_called_with(state="normal")
         self.app.stop_btn.configure.assert_called_with(state="disabled")
+
+    def test_referral_event_is_applied_by_main_event_consumer(self) -> None:
+        self.app.events.put({"type": "pending_balance", "value": "$1.2346"})
+        self.app.consume_events()
+        self.app.pending_balance_var.set.assert_called_once_with("$1.2346")
+        self.sign.assert_not_called()
+
+    def test_cancelled_referral_event_cannot_replace_display(self) -> None:
+        self.app.cancel_event.set()
+        self.app.events.put({"type": "pending_balance", "value": "$1.2346"})
+        self.app.consume_events()
+        self.app.pending_balance_var.set.assert_not_called()
 
     def test_new_day_clears_previous_status_before_due(self) -> None:
         with patch.object(main, "now_bj", return_value=self.due - timedelta(milliseconds=200)):
